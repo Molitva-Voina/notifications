@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+.pnpm-store/
+coverage/
+.codebase-memory/
+src/generated/
+tz*.md
+!tz_done.md

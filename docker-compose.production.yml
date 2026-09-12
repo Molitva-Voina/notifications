@@ -1,0 +1,31 @@
+services:
+  notifications-migrate:
+    environment: &notifications-production-environment
+      NODE_ENV: production
+      DOCKER: ${DOCKER:?DOCKER must be true or false}
+      DATABASE_URL: postgresql://notifications:${NOTIFICATIONS_POSTGRES_PASSWORD:?set NOTIFICATIONS_POSTGRES_PASSWORD}@notifications-db:5432/notifications?schema=notifications
+      CONTENT_BASE_URL: ${CONTENT_BASE_URL:?set CONTENT_BASE_URL}
+      IDENTITY_SERVICE_JWKS_URL: ${IDENTITY_SERVICE_JWKS_URL:?set IDENTITY_SERVICE_JWKS_URL}
+      CONTENT_SERVICE_JWKS_URL: ${CONTENT_SERVICE_JWKS_URL:?set CONTENT_SERVICE_JWKS_URL}
+      COMMUNITY_SERVICE_JWKS_URL: ${COMMUNITY_SERVICE_JWKS_URL:?set COMMUNITY_SERVICE_JWKS_URL}
+      PRAYER_SERVICE_JWKS_URL: ${PRAYER_SERVICE_JWKS_URL:?set PRAYER_SERVICE_JWKS_URL}
+      ADMIN_SERVICE_SUBJECTS: ${ADMIN_SERVICE_SUBJECTS:?set ADMIN_SERVICE_SUBJECTS}
+      SMTP_HOST: ${SMTP_HOST:?set SMTP_HOST}
+      SMTP_PORT: ${SMTP_PORT:?set SMTP_PORT}
+      SMTP_SECURE: ${SMTP_SECURE:?set SMTP_SECURE}
+      SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:?set SMTP_REQUIRE_TLS}
+      SMTP_USERNAME: ${SMTP_USERNAME:?set SMTP_USERNAME}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:?set SMTP_PASSWORD}
+      MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS:?set MAIL_FROM_ADDRESS}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME:?set MAIL_FROM_NAME}
+      MAIL_REPLY_TO: ${MAIL_REPLY_TO:?set MAIL_REPLY_TO}
+
+  notifications:
+    environment: *notifications-production-environment
+
+  notifications-worker:
+    environment: *notifications-production-environment
+
+  notifications-db:
+    environment:
+      POSTGRES_PASSWORD: ${NOTIFICATIONS_POSTGRES_PASSWORD:?set NOTIFICATIONS_POSTGRES_PASSWORD}

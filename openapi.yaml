@@ -1,0 +1,148 @@
+openapi: 3.1.0
+info:
+  title: Molitva Notifications internal API
+  version: 1.0.0
+servers:
+  - url: http://notifications:3005
+paths:
+  /internal/v1/deliveries:
+    post:
+      operationId: createDelivery
+      security:
+        - serviceJwt: [notifications:deliver]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateDelivery'
+      responses:
+        '202':
+          description: Delivery durably accepted or idempotently confirmed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryAccepted'
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /internal/v1/deliveries/{deliveryId}:
+    get:
+      operationId: getDelivery
+      security:
+        - serviceJwt: [notifications:deliver]
+      parameters:
+        - name: deliveryId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Safe delivery status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeliveryStatus'
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200': { description: Process is alive }
+  /ready:
+    get:
+      operationId: readiness
+      responses:
+        '200': { description: Database, schema, worker and queue are ready }
+        '503': { description: Service cannot reliably accept deliveries }
+  /metrics:
+    get:
+      operationId: metrics
+      responses:
+        '200': { description: Prometheus text exposition }
+  /.well-known/service-jwks.json:
+    get:
+      operationId: serviceJwks
+      responses:
+        '200': { description: Notifications outbound JWT public keys }
+        '404': { description: Outbound signing is not configured }
+components:
+  securitySchemes:
+    serviceJwt:
+      type: oauth2
+      flows:
+        clientCredentials:
+          tokenUrl: https://identity.invalid/internal/service-token
+          scopes:
+            notifications:deliver: Create and inspect own deliveries
+            notifications:admin: Inspect deliveries from all services
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, format: uuid }
+    CorrelationId:
+      name: X-Correlation-Id
+      in: header
+      required: false
+      schema: { type: string, maxLength: 128 }
+  schemas:
+    CreateDelivery:
+      type: object
+      additionalProperties: false
+      required: [channel, recipient, templateCode, locale, variables, requestedBy]
+      properties:
+        channel: { type: string, const: email }
+        recipient:
+          type: object
+          additionalProperties: false
+          required: [email]
+          properties:
+            email: { type: string, format: email, maxLength: 254 }
+        templateCode: { type: string, maxLength: 120, pattern: '^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$' }
+        locale: { type: string, maxLength: 16 }
+        variables: { type: object }
+        requestedBy: { type: string, maxLength: 64 }
+    DeliveryAccepted:
+      type: object
+      required: [deliveryId, status]
+      properties:
+        deliveryId: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/Status' }
+    DeliveryStatus:
+      type: object
+      required: [deliveryId, status, attemptCount, nextAttemptAt, lastErrorCode]
+      properties:
+        deliveryId: { type: string, format: uuid }
+        status: { $ref: '#/components/schemas/Status' }
+        attemptCount: { type: integer, minimum: 0 }
+        nextAttemptAt: { type: [string, 'null'], format: date-time }
+        lastErrorCode: { type: [string, 'null'] }
+        deliveredAt: { type: [string, 'null'], format: date-time }
+        createdAt: { type: string, format: date-time }
+    Status:
+      type: string
+      enum: [pending, processing, delivered, retrying, dead, cancelled]
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+  responses:
+    Error:
+      description: Safe error envelope
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'

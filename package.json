@@ -1,0 +1,49 @@
+{
+  "name": "notifications",
+  "version": "1.0.0",
+  "description": "Reliable notification delivery service for Molitva",
+  "private": true,
+  "main": "dist/src/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/index.js",
+    "worker": "node dist/src/worker-entry.js",
+    "dev": "tsx watch src/index.ts",
+    "dev:worker": "tsx watch src/worker-entry.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "pnpm build && node --test --test-concurrency=1 dist/tests/core.test.js",
+    "test:integration": "pnpm build && node --test --test-concurrency=1 dist/tests/integration.test.js",
+    "test:e2e": "pnpm build && node --test --test-concurrency=1 dist/tests/e2e.test.js",
+    "verify": "pnpm format:check && pnpm lint && pnpm prisma:validate && pnpm test && pnpm test:integration && pnpm test:e2e",
+    "prisma:generate": "prisma generate",
+    "prisma:validate": "prisma validate",
+    "prisma:format": "prisma format",
+    "db:migrate:dev": "prisma migrate dev",
+    "db:migrate:deploy": "prisma migrate deploy",
+    "db:migrate:status": "prisma migrate status",
+    "db:studio": "prisma studio",
+    "postinstall": "prisma generate"
+  },
+  "dependencies": {
+    "@prisma/client": "6.19.3",
+    "@prometheus-io/client": "0.16.1",
+    "express": "5.2.1",
+    "nodemailer": "10.0.0",
+    "pino": "10.3.1",
+    "pino-http": "11.0.0"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.6",
+    "@types/node": "22.18.0",
+    "prettier": "3.9.6",
+    "prisma": "6.19.3",
+    "tsx": "4.20.6",
+    "typescript": "6.0.3"
+  },
+  "engines": {
+    "node": "22.14.0"
+  },
+  "packageManager": "pnpm@10.15.1"
+}

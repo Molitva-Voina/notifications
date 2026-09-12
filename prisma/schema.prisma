@@ -1,0 +1,80 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  schemas  = ["notifications"]
+}
+
+enum DeliveryStatus {
+  PENDING    @map("pending")
+  PROCESSING @map("processing")
+  DELIVERED  @map("delivered")
+  RETRYING   @map("retrying")
+  DEAD       @map("dead")
+  CANCELLED  @map("cancelled")
+
+  @@map("delivery_status")
+  @@schema("notifications")
+}
+
+model NotificationDelivery {
+  id                 String            @id @default(uuid()) @db.Uuid
+  idempotencyKey     String            @map("idempotency_key") @db.Uuid
+  requestHash        String            @map("request_hash") @db.Char(64)
+  requestedBy        String            @map("requested_by") @db.VarChar(64)
+  channel            String            @db.VarChar(16)
+  recipientEncrypted Bytes             @map("recipient_encrypted") @db.ByteA
+  templateCode       String            @map("template_code") @db.VarChar(120)
+  templateVersion    String?           @map("template_version") @db.VarChar(80)
+  locale             String            @db.VarChar(16)
+  variablesEncrypted Bytes             @map("variables_encrypted") @db.ByteA
+  renderedEncrypted  Bytes?            @map("rendered_encrypted") @db.ByteA
+  status             DeliveryStatus    @default(PENDING)
+  attemptCount       Int               @default(0) @map("attempt_count")
+  nextAttemptAt      DateTime           @default(now()) @map("next_attempt_at") @db.Timestamptz(6)
+  lockedAt           DateTime?          @map("locked_at") @db.Timestamptz(6)
+  lockedBy           String?            @map("locked_by") @db.VarChar(128)
+  deliveredAt        DateTime?          @map("delivered_at") @db.Timestamptz(6)
+  lastErrorCode      String?            @map("last_error_code") @db.VarChar(64)
+  lastErrorAt        DateTime?          @map("last_error_at") @db.Timestamptz(6)
+  correlationId      String             @map("correlation_id") @db.VarChar(128)
+  createdAt          DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime           @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  expiresAt          DateTime           @map("expires_at") @db.Timestamptz(6)
+  attempts           DeliveryAttempt[]
+
+  @@unique([requestedBy, idempotencyKey], map: "notification_deliveries_requested_by_idempotency_key_key")
+  @@index([status, nextAttemptAt, createdAt], map: "notification_deliveries_claim_idx")
+  @@index([expiresAt], map: "notification_deliveries_expires_at_idx")
+  @@map("notification_deliveries")
+  @@schema("notifications")
+}
+
+model DeliveryAttempt {
+  id               BigInt               @id @default(autoincrement()) @db.BigInt
+  deliveryId       String               @map("delivery_id") @db.Uuid
+  attemptNumber    Int                  @map("attempt_number")
+  resultClass      String               @map("result_class") @db.VarChar(64)
+  smtpResponseCode Int?                 @map("smtp_response_code")
+  startedAt        DateTime             @default(now()) @map("started_at") @db.Timestamptz(6)
+  finishedAt       DateTime?            @map("finished_at") @db.Timestamptz(6)
+  delivery         NotificationDelivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+
+  @@unique([deliveryId, attemptNumber], map: "delivery_attempts_delivery_id_attempt_number_key")
+  @@index([startedAt], map: "delivery_attempts_started_at_idx")
+  @@map("delivery_attempts")
+  @@schema("notifications")
+}
+
+model WorkerHeartbeat {
+  workerId   String   @id @map("worker_id") @db.VarChar(128)
+  lastSeenAt DateTime @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+  startedAt  DateTime @default(now()) @map("started_at") @db.Timestamptz(6)
+
+  @@index([lastSeenAt], map: "worker_heartbeats_last_seen_at_idx")
+  @@map("worker_heartbeats")
+  @@schema("notifications")
+}
