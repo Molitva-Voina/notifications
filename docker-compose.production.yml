@@ -21,11 +21,16 @@ services:
       MAIL_REPLY_TO: ${MAIL_REPLY_TO:?set MAIL_REPLY_TO}
 
   notifications:
+    ports: !reset []
     environment: *notifications-production-environment
 
   notifications-worker:
     environment: *notifications-production-environment
 
   notifications-db:
+    ports: !reset []
     environment:
       POSTGRES_PASSWORD: ${NOTIFICATIONS_POSTGRES_PASSWORD:?set NOTIFICATIONS_POSTGRES_PASSWORD}
+
+  mailpit:
+    ports: !reset []
