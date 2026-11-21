@@ -31,6 +31,9 @@ export const logger = pino({
 
 export const requestLogger = pinoHttp({
   logger,
+  autoLogging: {
+    ignore: (req) => req.url?.split('?')[0] === '/health',
+  },
   customProps: (req) => ({ correlationId: req.headers['x-correlation-id'] }),
   serializers: {
     req: (req) => ({ method: req.method, url: req.url, correlationId: req.headers['x-correlation-id'] }),

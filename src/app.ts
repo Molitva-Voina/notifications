@@ -37,6 +37,9 @@ export function createApp(dependencies: {
   app.use(
     pinoHttp({
       logger,
+      autoLogging: {
+        ignore: (req) => req.url?.split('?')[0] === '/health',
+      },
       redact: {
         paths: ['req.headers.authorization', 'req.body.recipient', 'req.body.variables', 'res.headers.set-cookie'],
         censor: '[REDACTED]',
