@@ -10,7 +10,7 @@ import { SmtpSender } from './smtp';
 import { Vault } from './vault';
 
 export function createDependencies() {
-  const repository = new DeliveryRepository(prisma);
+  const repository = new DeliveryRepository(prisma, settings.delivery.queueMaxSize);
   const vault = new Vault(settings.encryption.key);
   const tokens = new OutboundServiceToken();
   const verifier = new ServiceJwtVerifier(settings.auth);

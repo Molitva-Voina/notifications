@@ -2,6 +2,16 @@ import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from '@pro
 
 export class NotificationMetrics {
   readonly registry = new Registry();
+  readonly active = new Gauge({
+    name: 'notifications_worker_active',
+    help: 'Deliveries currently processing.',
+    registers: [this.registry],
+  });
+  readonly progress = new Gauge({
+    name: 'notifications_worker_progress_timestamp_seconds',
+    help: 'Last completed delivery or successful idle poll.',
+    registers: [this.registry],
+  });
   readonly accepted = new Counter({
     name: 'notifications_deliveries_accepted_total',
     help: 'Accepted delivery commands.',
@@ -18,6 +28,11 @@ export class NotificationMetrics {
     name: 'notifications_delivery_duration_seconds',
     help: 'Time from acceptance to successful delivery.',
     buckets: [0.1, 0.5, 1, 2, 5, 10, 30, 60, 300, 1800, 3600],
+    registers: [this.registry],
+  });
+  readonly queueCapacity = new Gauge({
+    name: 'notifications_queue_capacity',
+    help: 'Maximum active deliveries accepted by this service.',
     registers: [this.registry],
   });
   readonly queueSize = new Gauge({

@@ -83,6 +83,7 @@ export function createApp(dependencies: {
         throw errors.unauthorized('METRICS_AUTH_REQUIRED', 'Требуется авторизация метрик');
       }
       const queue = await dependencies.repository.queueStats();
+      dependencies.metrics.queueCapacity.set(settings.delivery.queueMaxSize);
       dependencies.metrics.queueSize.set(queue.size);
       dependencies.metrics.oldestPending.set(queue.oldestAgeSeconds);
       res.type(dependencies.metrics.registry.contentType).send(await dependencies.metrics.registry.metrics());

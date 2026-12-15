@@ -55,9 +55,13 @@ Workers claim jobs with `FOR UPDATE SKIP LOCKED`. A claim increments `attemptCou
 min(RETRY_MAX_MS, RETRY_BASE_MS * 2^(attempt-1)) * [0.5, 1.0)
 ```
 
-SMTP 4xx, network failures, Content 5xx and timeouts retry. SMTP 5xx, rejected/missing templates, invalid rendered output and auth/configuration errors become `dead`. A temporary failure also becomes `dead` after `DELIVERY_MAX_ATTEMPTS`. Stale `processing` leases are recovered automatically. Shutdown stops claiming new work and waits for current sends.
+SMTP 4xx responses, known connection setup failures, Content 5xx responses and Content timeouts retry. SMTP 5xx responses, rejected or missing templates, invalid rendered output and configuration errors become `dead`. Retryable failures become `dead` after `DELIVERY_MAX_ATTEMPTS`.
 
-The service cannot provide mathematically exactly-once delivery across the SMTP boundary: a process can crash after SMTP accepted a message but before the database commit. The idempotency contract prevents duplicate API jobs; provider-side message deduplication should be enabled if the SMTP provider offers it.
+The worker commits `smtp_sending` on the current attempt before calling SMTP. A stale claim before this point can retry. Once SMTP accepts the message, the worker retries only the database confirmation. An uncertain final response or a restart with an unfinished `smtp_sending` attempt moves the delivery to `dead` with `SMTP_OUTCOME_UNKNOWN`. This also covers a crash just before the network call. The service prioritizes avoiding duplicate messages in that window. A message can remain unsent.
+
+Use the delivery ID, attempt number, correlation ID and stable Message-ID (`<delivery-id@sender-domain>`) to check the provider logs before retention expires. If the provider confirms acceptance, do not resend. If it confirms non-acceptance, request a fresh delivery from the originating service when still appropriate. Leave unresolved outcomes on hold. SMTP does not guarantee exactly-once delivery.
+
+During rollout, drain and stop the previous workers before starting this version. Old workers automatically retry every stale claim and cannot recognize the new marker. Check any outstanding older `processing` attempts against provider logs before the switch.
 
 ## Security and operations
 

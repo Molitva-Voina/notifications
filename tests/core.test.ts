@@ -169,3 +169,55 @@ test('service JWT verifies RS256 claims, scope, audience and cached key lookup',
     (error: unknown) => error instanceof AppError && error.statusCode === 401,
   );
 });
+
+test('SMTP connection lost after DATA is not a safe retry', async (t) => {
+  const { createServer } = await import('node:net');
+  const { SmtpSender } = await import('../src/smtp.js');
+  const id = randomUUID();
+  let accepted = '';
+  const server = createServer((socket) => {
+    socket.setEncoding('utf8');
+    socket.write('220 test ready\r\n');
+    let body = false;
+    let pending = '';
+    socket.on('data', (chunk) => {
+      pending += chunk;
+      while (pending.includes('\r\n')) {
+        const end = pending.indexOf('\r\n');
+        const line = pending.slice(0, end);
+        pending = pending.slice(end + 2);
+        if (body) {
+          if (line === '.') {
+            socket.end();
+            return;
+          }
+          accepted += line + '\n';
+        } else if (line === 'DATA') {
+          body = true;
+          socket.write('354 send data\r\n');
+        } else socket.write('250 ok\r\n');
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const smtp = new SmtpSender({
+    host: '127.0.0.1',
+    port,
+    secure: false,
+    requireTls: false,
+    username: '',
+    password: '',
+    fromAddress: 'mail@example.test',
+    fromName: 'Test',
+    connectionTimeoutMs: 2000,
+    socketTimeoutMs: 2000,
+  });
+  t.after(() => smtp.close());
+  await assert.rejects(
+    smtp.send('user@example.test', { subject: 'Test', text: 'Test', html: 'Test' }, randomUUID(), id),
+    { code: 'SMTP_OUTCOME_UNKNOWN', retryable: false },
+  );
+  assert.ok(accepted.includes('<' + id + '@example.test>'));
+});

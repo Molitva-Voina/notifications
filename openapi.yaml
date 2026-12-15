@@ -30,6 +30,9 @@ paths:
         '401': { $ref: '#/components/responses/Error' }
         '403': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+        '503':
+          $ref: '#/components/responses/Error'
+          description: QUEUE_FULL. Retry with the same idempotency key after capacity becomes available.
   /internal/v1/deliveries/{deliveryId}:
     get:
       operationId: getDelivery

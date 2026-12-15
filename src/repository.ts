@@ -1,4 +1,5 @@
-import { DeliveryStatus, Prisma, type NotificationDelivery, type PrismaClient } from '@prisma/client';
+import { DeliveryStatus, type NotificationDelivery, type PrismaClient } from '@prisma/client';
+import { errors } from './errors';
 import type { DeliveryView } from './types';
 
 export interface NewDeliveryRecord {
@@ -35,36 +36,30 @@ const view = (delivery: NotificationDelivery): DeliveryView => ({
 });
 
 export class DeliveryRepository {
-  constructor(private readonly db: PrismaClient) {}
+  constructor(
+    private readonly db: PrismaClient,
+    private readonly queueMaxSize = 100_000,
+  ) {}
 
   async createOrGet(
     record: NewDeliveryRecord,
   ): Promise<{ delivery: DeliveryView; created: boolean; hashMatches: boolean }> {
-    const existing = await this.db.notificationDelivery.findUnique({
-      where: {
-        requestedBy_idempotencyKey: {
-          requestedBy: record.requestedBy,
-          idempotencyKey: record.idempotencyKey,
-        },
-      },
-    });
-    if (existing)
-      return { delivery: view(existing), created: false, hashMatches: existing.requestHash === record.requestHash };
-    try {
-      const created = await this.db.notificationDelivery.create({ data: record });
-      return { delivery: view(created), created: true, hashMatches: true };
-    } catch (error) {
-      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
-      const raced = await this.db.notificationDelivery.findUniqueOrThrow({
-        where: {
-          requestedBy_idempotencyKey: {
-            requestedBy: record.requestedBy,
-            idempotencyKey: record.idempotencyKey,
-          },
-        },
+    return this.db.$transaction(async (tx) => {
+      // Serialize admission across all API instances. Existing keys do not consume new slots.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('notifications.admission'))`;
+      const { requestedBy, idempotencyKey } = record;
+      const existing = await tx.notificationDelivery.findUnique({
+        where: { requestedBy_idempotencyKey: { requestedBy, idempotencyKey } },
       });
-      return { delivery: view(raced), created: false, hashMatches: raced.requestHash === record.requestHash };
-    }
+      if (existing)
+        return { delivery: view(existing), created: false, hashMatches: existing.requestHash === record.requestHash };
+      const queued = await tx.notificationDelivery.count({
+        where: { status: { in: [DeliveryStatus.PENDING, DeliveryStatus.RETRYING, DeliveryStatus.PROCESSING] } },
+      });
+      if (queued >= this.queueMaxSize) throw errors.unavailable('QUEUE_FULL', 'Очередь доставки заполнена');
+      const created = await tx.notificationDelivery.create({ data: record });
+      return { delivery: view(created), created: true, hashMatches: true };
+    });
   }
 
   async get(id: string): Promise<DeliveryView | null> {
@@ -103,23 +98,47 @@ export class DeliveryRepository {
     });
   }
 
+  private ownership(delivery: ClaimedDelivery) {
+    return {
+      id: delivery.id,
+      status: DeliveryStatus.PROCESSING,
+      lockedBy: delivery.lockedBy,
+      attemptCount: delivery.attemptCount,
+    };
+  }
+
   async saveRendered(
-    id: string,
-    workerId: string,
+    delivery: ClaimedDelivery,
     encrypted: Uint8Array<ArrayBuffer>,
     templateVersion: string,
   ): Promise<void> {
     const updated = await this.db.notificationDelivery.updateMany({
-      where: { id, status: DeliveryStatus.PROCESSING, lockedBy: workerId },
+      where: this.ownership(delivery),
       data: { renderedEncrypted: encrypted, templateVersion },
     });
     if (!updated.count) throw new Error('DELIVERY_LOCK_LOST');
   }
 
-  async delivered(delivery: ClaimedDelivery): Promise<void> {
+  // Commit before touching SMTP. A crashed sender may have handed the message off.
+  async beginSmtp(delivery: ClaimedDelivery): Promise<void> {
     await this.db.$transaction(async (tx) => {
       const updated = await tx.notificationDelivery.updateMany({
-        where: { id: delivery.id, status: DeliveryStatus.PROCESSING, lockedBy: delivery.lockedBy },
+        where: this.ownership(delivery),
+        data: { lockedAt: new Date() },
+      });
+      if (!updated.count) throw new Error('DELIVERY_LOCK_LOST');
+      const started = await tx.deliveryAttempt.updateMany({
+        where: { id: delivery.activeAttemptId, resultClass: 'processing', finishedAt: null },
+        data: { resultClass: 'smtp_sending' },
+      });
+      if (!started.count) throw new Error('DELIVERY_LOCK_LOST');
+    });
+  }
+
+  async delivered(delivery: ClaimedDelivery, smtpResponseCode?: number): Promise<void> {
+    await this.db.$transaction(async (tx) => {
+      const updated = await tx.notificationDelivery.updateMany({
+        where: this.ownership(delivery),
         data: {
           status: DeliveryStatus.DELIVERED,
           deliveredAt: new Date(),
@@ -129,10 +148,15 @@ export class DeliveryRepository {
           lastErrorAt: null,
         },
       });
-      if (!updated.count) throw new Error('DELIVERY_LOCK_LOST');
+      if (!updated.count) {
+        // The commit may have succeeded before the database connection was lost.
+        const done = await tx.deliveryAttempt.findUnique({ where: { id: delivery.activeAttemptId } });
+        if (done?.resultClass === 'delivered') return;
+        throw new Error('DELIVERY_LOCK_LOST');
+      }
       await tx.deliveryAttempt.update({
         where: { id: delivery.activeAttemptId },
-        data: { resultClass: 'delivered', finishedAt: new Date() },
+        data: { resultClass: 'delivered', smtpResponseCode, finishedAt: new Date() },
       });
     });
   }
@@ -145,7 +169,7 @@ export class DeliveryRepository {
   ): Promise<void> {
     await this.db.$transaction(async (tx) => {
       const updated = await tx.notificationDelivery.updateMany({
-        where: { id: delivery.id, status: DeliveryStatus.PROCESSING, lockedBy: delivery.lockedBy },
+        where: this.ownership(delivery),
         data: {
           status: terminal ? DeliveryStatus.DEAD : DeliveryStatus.RETRYING,
           nextAttemptAt,
@@ -170,25 +194,39 @@ export class DeliveryRepository {
   async recoverStale(lockTimeoutMs: number): Promise<number> {
     return this.db.$transaction(async (tx) => {
       const stale = new Date(Date.now() - lockTimeoutMs);
-      const recovered = await tx.$queryRaw<Array<{ id: string }>>`
-        UPDATE notifications.notification_deliveries
-        SET status = 'retrying',
-            next_attempt_at = CURRENT_TIMESTAMP,
-            locked_at = NULL,
-            locked_by = NULL,
-            last_error_code = 'STALE_PROCESSING_RECOVERED',
-            last_error_at = CURRENT_TIMESTAMP,
-            updated_at = CURRENT_TIMESTAMP
+      const rows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM notifications.notification_deliveries
         WHERE status = 'processing' AND locked_at < ${stale}
-        RETURNING id
+        ORDER BY locked_at, id FOR UPDATE SKIP LOCKED LIMIT 200
       `;
-      if (recovered.length) {
+      if (!rows.length) return 0;
+      const ids = rows.map((row) => row.id);
+      const sending = await tx.deliveryAttempt.findMany({
+        where: { deliveryId: { in: ids }, finishedAt: null, resultClass: 'smtp_sending' },
+        select: { deliveryId: true },
+      });
+      const uncertain = new Set(sending.map((row) => row.deliveryId));
+      for (const ambiguous of [true, false]) {
+        const batch = ids.filter((id) => uncertain.has(id) === ambiguous);
+        if (!batch.length) continue;
+        const code = ambiguous ? 'SMTP_OUTCOME_UNKNOWN' : 'STALE_PROCESSING_RECOVERED';
+        await tx.notificationDelivery.updateMany({
+          where: { id: { in: batch } },
+          data: {
+            status: ambiguous ? DeliveryStatus.DEAD : DeliveryStatus.RETRYING,
+            nextAttemptAt: new Date(),
+            lockedAt: null,
+            lockedBy: null,
+            lastErrorCode: code,
+            lastErrorAt: new Date(),
+          },
+        });
         await tx.deliveryAttempt.updateMany({
-          where: { deliveryId: { in: recovered.map(({ id }) => id) }, finishedAt: null },
-          data: { resultClass: 'STALE_PROCESSING_RECOVERED', finishedAt: new Date() },
+          where: { deliveryId: { in: batch }, finishedAt: null },
+          data: { resultClass: code, finishedAt: new Date() },
         });
       }
-      return recovered.length;
+      return rows.length;
     });
   }
 

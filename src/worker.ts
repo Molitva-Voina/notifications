@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type { Logger } from 'pino';
@@ -19,7 +20,8 @@ export class DeliveryWorker {
   readonly workerId = `${hostname()}:${process.pid}:${randomUUID()}`;
   private stopping = false;
   private running?: Promise<void>;
-  private lastMaintenanceAt = 0;
+  private readonly shutdown = new AbortController();
+  private lastProgress = Date.now();
 
   constructor(
     private readonly dependencies: {
@@ -56,7 +58,9 @@ export class DeliveryWorker {
       deliveryId: delivery.id,
       requestedBy: delivery.requestedBy,
     });
-    let phase: 'decrypt' | 'render' | 'smtp' = 'decrypt';
+    let phase: 'decrypt' | 'render' | 'persist' | 'smtp' = 'decrypt';
+    let responseCode: number | undefined;
+    let smtpStartedAt = 0;
     const startedAt = Date.now();
     try {
       const recipient = vault.decryptJson<{ email: string }>(delivery.recipientEncrypted);
@@ -68,19 +72,19 @@ export class DeliveryWorker {
         phase = 'render';
         const result = await content.render(delivery.templateCode, delivery.locale, variables, delivery.correlationId);
         rendered = result.rendered;
-        await repository.saveRendered(delivery.id, this.workerId, vault.encryptJson(rendered), result.version);
+        phase = 'persist';
+        await repository.saveRendered(delivery, vault.encryptJson(rendered), result.version);
       }
+      phase = 'persist';
+      await repository.beginSmtp(delivery);
       phase = 'smtp';
-      const smtpStartedAt = Date.now();
-      await smtp.send(recipient.email, rendered, delivery.correlationId);
-      metrics.smtpLatency.observe((Date.now() - smtpStartedAt) / 1_000);
-      metrics.smtpAvailable.set(1);
-      await repository.delivered(delivery);
-      metrics.outcomes.inc({ status: 'delivered' });
-      metrics.endToEnd.observe((Date.now() - delivery.createdAt.valueOf()) / 1_000);
-      log.info({ attemptCount: delivery.attemptCount }, 'delivery_delivered');
+      smtpStartedAt = Date.now();
+      responseCode = await smtp.send(recipient.email, rendered, delivery.correlationId, delivery.id);
     } catch (error) {
-      const failure = this.normalizeFailure(error);
+      const failure =
+        phase === 'smtp' && !(error instanceof DeliveryFailure)
+          ? new DeliveryFailure('SMTP_OUTCOME_UNKNOWN', false)
+          : this.normalizeFailure(error);
       if (phase === 'render') metrics.renderErrors.inc({ error_class: failure.code });
       if (phase === 'smtp') {
         metrics.smtpErrors.inc({ error_class: failure.code });
@@ -110,20 +114,50 @@ export class DeliveryWorker {
         },
         terminal ? 'delivery_dead' : 'delivery_retry_scheduled',
       );
+      return;
     }
+
+    // SMTP has accepted the message. No error below may schedule another send.
+    metrics.smtpLatency.observe((Date.now() - smtpStartedAt) / 1_000);
+    metrics.smtpAvailable.set(1);
+    const deadline = smtpStartedAt + config.lockTimeoutMs;
+    for (let retry = 0; ; retry++) {
+      try {
+        await repository.delivered(delivery, responseCode);
+        break;
+      } catch (error) {
+        const lost = error instanceof Error && error.message === 'DELIVERY_LOCK_LOST';
+        const pause = Math.min(1000, 50 * 2 ** retry);
+        if (lost || retry >= 5 || this.stopping || Date.now() + pause >= deadline) {
+          // Leave the durable smtp_sending marker for maintenance to quarantine.
+          metrics.outcomes.inc({ status: 'accepted_unconfirmed' });
+          log.error(
+            { attemptCount: delivery.attemptCount, smtpResponseCode: responseCode },
+            'delivery_accepted_not_persisted',
+          );
+          return;
+        }
+        await wait(pause);
+      }
+    }
+    metrics.outcomes.inc({ status: 'delivered' });
+    metrics.endToEnd.observe((Date.now() - delivery.createdAt.valueOf()) / 1_000);
+    log.info({ attemptCount: delivery.attemptCount }, 'delivery_delivered');
   }
 
   async tick(): Promise<boolean> {
     const delivery = await this.dependencies.repository.claim(this.workerId);
     if (!delivery) return false;
-    await this.process(delivery);
+    this.dependencies.metrics.active.inc();
+    try {
+      await this.process(delivery);
+    } finally {
+      this.dependencies.metrics.active.dec();
+    }
     return true;
   }
 
   private async maintenance(): Promise<void> {
-    const now = Date.now();
-    if (now - this.lastMaintenanceAt < this.dependencies.config.maintenanceMs) return;
-    this.lastMaintenanceAt = now;
     const recovered = await this.dependencies.repository.recoverStale(this.dependencies.config.lockTimeoutMs);
     if (recovered) {
       this.dependencies.metrics.recovered.inc(recovered);
@@ -134,34 +168,46 @@ export class DeliveryWorker {
     if (cancelled || deleted) this.dependencies.logger.info({ cancelled, deleted }, 'delivery_retention_applied');
   }
 
-  private async loop(): Promise<void> {
-    const { repository, config } = this.dependencies;
-    let lastHeartbeat = 0;
+  private async loop(job: string, interval: number, run: () => Promise<boolean | void>): Promise<void> {
     while (!this.stopping) {
       try {
-        if (Date.now() - lastHeartbeat >= config.heartbeatMs) {
-          await repository.heartbeat(this.workerId);
-          lastHeartbeat = Date.now();
-        }
-        await this.maintenance();
-        const completed = await Promise.all(Array.from({ length: config.concurrency }, () => this.tick()));
-        if (!completed.some(Boolean)) await wait(config.pollMs);
+        if (await run()) continue;
       } catch (error) {
         this.dependencies.logger.error(
-          { errorCode: 'WORKER_LOOP_FAILED', errorType: String((error as Error)?.name ?? 'Error').slice(0, 64) },
+          { job, errorCode: 'WORKER_LOOP_FAILED', errorType: String((error as Error)?.name ?? 'Error').slice(0, 64) },
           'notifications_worker_loop_failed',
         );
-        await wait(config.pollMs);
       }
+      await sleep(interval, undefined, { signal: this.shutdown.signal }).catch((error) => {
+        if (!this.stopping) throw error;
+      });
     }
   }
 
   start(): void {
-    if (!this.running) this.running = this.loop();
+    if (this.running || this.stopping) return;
+    const { repository, config, metrics } = this.dependencies;
+    this.lastProgress = Date.now();
+    const poll = async () => {
+      const busy = await this.tick();
+      this.lastProgress = Date.now();
+      metrics.progress.set(this.lastProgress / 1000);
+      return busy;
+    };
+    this.running = Promise.all([
+      this.loop('heartbeat', config.heartbeatMs, async () => {
+        // A live timer must not hide a stalled claim loop indefinitely.
+        if (Date.now() - this.lastProgress <= Math.max(config.lockTimeoutMs, config.pollMs * 3))
+          await repository.heartbeat(this.workerId);
+      }),
+      this.loop('maintenance', config.maintenanceMs, () => this.maintenance()),
+      ...Array.from({ length: config.concurrency }, () => this.loop('delivery', config.pollMs, poll)),
+    ]).then(() => undefined);
   }
 
   async stop(): Promise<void> {
     this.stopping = true;
+    this.shutdown.abort();
     await this.running;
     this.dependencies.smtp.close();
   }
